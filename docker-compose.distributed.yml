@@ -1,121 +1,227 @@
+# Docker Compose dosya formatı sürümünü belirler; modern ağ, hacim (volume) ve servis bağımlılık özelliklerini kullanabilmek için 3.8 seçilir.
 version: "3.8"
 
+# Dağıtık büyük veri kümesini oluşturan tüm konteyner servislerini (HDFS + Apache Spark) bu blok altında tanımlar.
 services:
   # =========================================================================
   # HADOOP DISTRIBUTED FILE SYSTEM (HDFS) - REPLICATION FACTOR = 3
   # =========================================================================
+  # HDFS'in ana yönetim düğümünü (NameNode) tanımlar; tüm dosya/dizin metadata'sını ve hangi bloğun hangi DataNode'da tutulduğunu (Block Map) yönetmek için zorunludur.
   namenode:
+    # Hadoop 3.2.1 ve Java 8 içeren hazır NameNode Docker imajını kullanır; manuel Hadoop kurulumu ve bağımlılık hatalarından kaçınmak için tercih edilir.
     image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    # Konteynere sabit ve okunabilir bir ad verir; hdfs_replication_manager.py içinden "docker exec bigdata-namenode ..." komutlarıyla doğrudan erişebilmek için yapılır.
     container_name: bigdata-namenode
+    # Konteyner beklenmedik şekilde kapanırsa veya sistem yeniden başlarsa otomatik ayağa kalkmasını sağlar; küme sürekliliği için tanımlanır.
     restart: always
+    # Konteyner içindeki portları yerel bilgisayara (host) açarak tarayıcıdan ve uygulamalardan erişim sağlar.
     ports:
-      - "9870:9870"  # HDFS NameNode Web UI
-      - "9000:9000"  # HDFS RPC Port
+      # HDFS NameNode Web arayüzünü http://localhost:9870 adresinden izlemek (blok durumu, DataNode sağlığı) için açılır.
+      - "9870:9870" # HDFS NameNode Web UI
+      # Spark ve istemci uygulamalarının hdfs://namenode:9000 üzerinden HDFS ile haberleşmesi (RPC) için açılır.
+      - "9000:9000" # HDFS RPC Port
+    # NameNode'un başlangıç yapılandırmasını (core-site.xml ve hdfs-site.xml ayarlarını) ortam değişkenleriyle otomatik uygular.
     environment:
+      # Hadoop kümesine benzersiz bir isim atar; Web UI ve log takibinde kümeyi tanımlamak için kullanılır.
       - CLUSTER_NAME=bigdata-cluster
+      # Varsayılan dağıtık dosya sistemi adresini belirler; tüm HDFS komutlarının bu NameNode'a yönlenmesi için gereklidir.
       - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      # Replikasyon faktörünü 3 yapar; her veri bloğunun 3 farklı DataNode'a kopyalanarak 2 düğüm arızasına kadar sıfır veri kaybı sağlaması için kritik ayardır.
       - HDFS_CONF_dfs_replication=3
+      # Her HDFS bloğunun boyutunu 128 MB (134.217.728 byte) yapar; 1 GB+ dosyaların paralel okunabilir bloklara (örn. 9 blok) bölünmesi için endüstri standardıdır.
       - HDFS_CONF_dfs_blocksize=134217728 # 128 MB Block Size
+    # Kalıcı depolama ve yerel proje verilerine erişim için disk bağlama (volume mount) tanımlarını içerir.
     volumes:
+      # NameNode metadata ve fsimage kayıtlarını kalıcı Docker hacminde saklar; konteyner yeniden başlasa bile HDFS dizin yapısının silinmemesi için yapılır.
       - hadoop_namenode:/hadoop/dfs/name
+      # Projedeki yerel ./data klasörünü konteyner içine bağlar; ürettiğimiz CSV/Parquet dosyalarını "hdfs dfs -put" ile doğrudan HDFS'e yükleyebilmek için eklenir.
       - ./data:/opt/local_data
+    # Konteyneri ortak özel ağa bağlar; diğer DataNode ve Spark konteynerlerinin "namenode" ismiyle DNS üzerinden erişebilmesi için gereklidir.
     networks:
+      # Tüm küme servislerinin haberleşeceği ortak köprü ağıdır.
       - bigdata-net
 
+  # 1. HDFS Veri Düğümünü (DataNode-1) tanımlar; 128 MB'lık veri bloklarının 1. replikasını fiziksel olarak depolamak için oluşturulur.
   datanode1:
+    # NameNode ile aynı sürümde (Hadoop 3.2.1) DataNode imajını kullanır; protokol uyumluluğu için eşleştirilir.
     image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    # Arıza toleransı testlerinde (örn. docker stop bigdata-datanode-1) düğümü kolayca hedefleyebilmek için sabit ad verir.
     container_name: bigdata-datanode-1
+    # Geçici hatalarda düğümün otomatik yeniden başlamasını sağlar.
     restart: always
+    # DataNode'un hangi NameNode'a bağlanacağını ve replikasyon politikasını ortam değişkenleriyle bildirir.
     environment:
+      # DataNode'un kayıt (heartbeat ve blok raporu) göndereceği NameNode RPC adresini belirtir.
       - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      # Düğüm seviyesinde replikasyon faktörünü 3 olarak hizalar.
       - HDFS_CONF_dfs_replication=3
+    # Bu düğüme yazılan 128 MB'lık HDFS bloklarının kalıcı saklanması için disk hacmi bağlar.
     volumes:
+      # DataNode-1'e özel izole kalıcı disk hacmini /hadoop/dfs/data dizinine bağlar; replikaların birbirinden bağımsız saklanması için her DataNode'un kendi hacmi vardır.
       - hadoop_datanode1:/hadoop/dfs/data
+    # Başlatma sırasını belirler; DataNode'un kayıt olacağı NameNode servisinin önce başlamasını sağlamak için tanımlanır.
     depends_on:
+      # Önce namenode servisinin başlatılmasını zorunlu kılar.
       - namenode
+    # NameNode ve Spark Worker'larla aynı ağda haberleşebilmesi için ağı tanımlar.
     networks:
+      # Kümenin ortak ağına katılır.
       - bigdata-net
 
+  # 2. HDFS Veri Düğümünü (DataNode-2) tanımlar; her bloğun 2. bağımsız kopyasını (replika) tutarak yedeklilik sağlamak için oluşturulur.
   datanode2:
+    # Uyumlu Hadoop 3.2.1 DataNode imajını kullanır.
     image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    # İkinci veri düğümüne benzersiz konteyner adı atar (arıza simülasyonlarında çöktürülebilecek bağımsız düğüm).
     container_name: bigdata-datanode-2
+    # Beklenmedik kapanmalarda servisi otomatik yeniden başlatır.
     restart: always
+    # DataNode-2 bağlantı ve replikasyon ayarlarını tanımlar.
     environment:
+      # NameNode RPC adresine bağlanarak kümeye dahil olmasını sağlar.
       - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      # Replikasyon faktörünün 3 olmasını destekler.
       - HDFS_CONF_dfs_replication=3
+    # DataNode-2 bloklarının kalıcı depolama bağlantısını tanımlar.
     volumes:
+      # DataNode-2'ye ait bağımsız kalıcı hacmi bağlar; DataNode-1'den tamamen ayrı veri kopyası tutmak için kullanılır.
       - hadoop_datanode2:/hadoop/dfs/data
+    # NameNode hazır olmadan başlamaması için servis bağımlılığı ekler.
     depends_on:
+      # NameNode servisine bağımlı olduğunu belirtir.
       - namenode
+    # Ortak küme ağına bağlantı tanımlar.
     networks:
+      # bigdata-net ağı üzerinden NameNode ve Spark ile iletişim kurar.
       - bigdata-net
 
+  # 3. HDFS Veri Düğümünü (DataNode-3) tanımlar; Replication Factor = 3 şartını fiilen karşılamak (en az 3 DataNode gerekir) için oluşturulur.
   datanode3:
+    # Uyumlu Hadoop 3.2.1 DataNode imajını kullanır.
     image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    # Üçüncü veri düğümüne sabit ad verir.
     container_name: bigdata-datanode-3
+    # Kesintisiz çalışma için otomatik yeniden başlatma politikası uygular.
     restart: always
+    # DataNode-3 ortam yapılandırmasını belirler.
     environment:
+      # NameNode'a heartbeat ve blok durumu bildirmek için hedef adresi verir.
       - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      # 3 replikalı dağıtık depolama ayarını tanımlar.
       - HDFS_CONF_dfs_replication=3
+    # DataNode-3 blokları için kalıcı disk hacmi bağlar.
     volumes:
+      # Üçüncü bağımsız kalıcı disk hacmini bağlar; ilk iki DataNode çökse bile verinin %100 korunmasını sağlar.
       - hadoop_datanode3:/hadoop/dfs/data
+    # Başlatma sırasını NameNode sonrasına bağlar.
     depends_on:
+      # NameNode servisinden sonra ayağa kalkmasını belirtir.
       - namenode
+    # Küme içi iletişim ağına dahil olur.
     networks:
+      # Ortak bigdata-net ağına bağlanır.
       - bigdata-net
 
   # =========================================================================
   # APACHE SPARK DAĞITIK HESAPLAMA KÜMESİ (MASTER + 2 WORKERS)
   # =========================================================================
+  # Apache Spark kümesinin koordinatör düğümünü (Master) tanımlar; gelen büyük veri işlerini (Job/Stage/Task) Worker'lara dağıtmak için kullanılır.
   spark-master:
+    # Hadoop 3.2 ile uyumlu Apache Spark 3.1.1 Master imajını kullanır; HDFS 3.2.1 üzerinden doğrudan Parquet/CSV okuyabilmek için uyumlu sürüm seçilir.
     image: bde2020/spark-master:3.1.1-hadoop3.2
+    # Spark komutlarını (spark-submit vb.) kolayca yönlendirmek için sabit konteyner adı tanımlar.
     container_name: bigdata-spark-master
+    # Spark Master izleme arayüzü ve iş gönderme portlarını yerel makineye açar.
     ports:
-      - "8080:8080"  # Spark Master Web UI
-      - "7077:7077"  # Spark Master RPC
+      # Spark Master Web UI arayüzünü http://localhost:8080 üzerinden takip etmek (aktif Worker'lar, çalışan job'lar) için açılır.
+      - "8080:8080" # Spark Master Web UI
+      # Spark Worker'ların ve PySpark uygulamalarının kümeye bağlanacağı ana RPC portunu (spark://spark-master:7077) açar.
+      - "7077:7077" # Spark Master RPC
+    # Spark Master başlangıç ve loglama yapılandırmasını ayarlar.
     environment:
+      # bde2020 imajının başlatma betiğinde Spark Master rolünü otomatik kurması için gerekli ortam değişkenidir.
       - INIT_DAEMON_STEP=setup_spark
+      # Çalıştırılan Spark işlerinin olay geçmişini (event log) kaydeder; performans ve DAG analizi yapılabilmesi için açılır.
       - SPARK_CONF_spark_eventLog_enabled=true
+    # Spark Master'ın yerel veri setlerine ve proje betiklerine doğrudan erişebilmesi için dizin bağlamalarını tanımlar.
     volumes:
+      # Projenin ./data klasörünü /opt/spark_data olarak bağlar; Spark işlerinin veri setlerine hızlı erişimi için kullanılır.
       - ./data:/opt/spark_data
+      # Tüm proje klasörünü /opt/project olarak bağlar; spark_analysis.py betiğini konteyner içinden doğrudan spark-submit ile çalıştırabilmek için eklenir.
       - ./:/opt/project
+    # HDFS düğümleri ve Spark Worker'larla iletişim kuracağı ağı belirler.
     networks:
+      # HDFS ile aynı bigdata-net ağına katılarak DataNode'lardan doğrudan veri okuyabilmesini sağlar.
       - bigdata-net
 
+  # 1. Apache Spark Çalışan Düğümünü (Worker-1) tanımlar; Spark Master'dan gelen analiz görevlerini paralel yürütmek için oluşturulur.
   spark-worker-1:
+    # Master ile birebir aynı sürümde Spark 3.1.1 Worker imajını kullanır; serileştirme/sürüm uyumsuzluğunu önler.
     image: bde2020/spark-worker:3.1.1-hadoop3.2
+    # İlk hesaplama düğümüne sabit ad verir.
     container_name: bigdata-spark-worker-1
+    # Worker'ın bağlanacağı Master düğümünün önce başlatılmasını sağlar.
     depends_on:
+      # spark-master servisinin öncelikli başlamasını tanımlar.
       - spark-master
+    # Worker-1'in kendi görev/executor izleme arayüzünü yerel bilgisayara açar.
     ports:
-      - "8081:8081"  # Spark Worker 1 Web UI
+      # Worker-1 Web UI arayüzünü http://localhost:8081 adresinden izleyebilmek için açılır.
+      - "8081:8081" # Spark Worker 1 Web UI
+    # Worker-1'in bağlanacağı Master adresini ve kullanabileceği donanım kaynak sınırlarını belirler.
     environment:
+      # Worker'ın kendisini kaydettireceği Spark Master RPC adresini belirtir.
       - SPARK_MASTER=spark://spark-master:7077
+      # Bu Worker'a 2 CPU çekirdeği ayırır; paralel partisyon işlerken yerel makinenin CPU'sunu kilitlememek için kaynak sınırı koyar.
       - SPARK_WORKER_CORES=2
+      # Bu Worker'a 2 GB RAM ayırır; tek makinede 7 konteyner çalışırken bellek taşmasını (OOM) önlemek için kontrollü bellek tahsisi yapar.
       - SPARK_WORKER_MEMORY=2g
+    # Master ve HDFS düğümleriyle haberleşeceği ağı tanımlar.
     networks:
+      # Ortak bigdata-net ağına bağlanır.
       - bigdata-net
 
+  # 2. Apache Spark Çalışan Düğümünü (Worker-2) tanımlar; paralel dağıtık hesaplama kapasitesini 2 katına (toplam 4 Core / 4 GB RAM) çıkarmak için oluşturulur.
   spark-worker-2:
+    # Master ve Worker-1 ile uyumlu Spark 3.1.1 Worker imajını kullanır.
     image: bde2020/spark-worker:3.1.1-hadoop3.2
+    # İkinci hesaplama düğümüne benzersiz ad verir.
     container_name: bigdata-spark-worker-2
+    # Spark Master ayağa kalktıktan sonra başlamasını sağlar.
     depends_on:
+      # spark-master servisine bağımlılık tanımlar.
       - spark-master
+    # Worker-2'nin kendi izleme arayüzünü çakışmayacak farklı bir porttan (8082) dışarı açar.
     ports:
-      - "8082:8082"  # Spark Worker 2 Web UI
+      # Worker-2 Web UI arayüzünü http://localhost:8082 adresinden izlemek için (8081 Worker-1'de olduğu için) 8082 portuna yönlendirir.
+      - "8082:8082" # Spark Worker 2 Web UI
+    # Worker-2 bağlantı ve donanım kaynak ayarlarını belirler.
     environment:
+      # Worker-2'nin Spark Master'a bağlanacağı RPC adresidir.
       - SPARK_MASTER=spark://spark-master:7077
+      # Paralel görev yürütümü için 2 CPU çekirdeği tahsis eder.
       - SPARK_WORKER_CORES=2
+      # Executor bellek işlemleri için 2 GB RAM sınırı koyar.
       - SPARK_WORKER_MEMORY=2g
+    # Ortak küme ağına bağlantı sağlar.
     networks:
+      # HDFS ve Spark Master ile aynı bigdata-net ağına dahil olur.
       - bigdata-net
 
+# Konteynerler silinse veya yeniden oluşturulsa dahi HDFS verilerinin kaybolmaması için Docker tarafından yönetilen kalıcı disk hacimlerini (named volumes) tanımlar.
 volumes:
-  hadoop_namenode:
-  hadoop_datanode1:
-  hadoop_datanode2:
+  # NameNode'un dosya sistemi metadata ve blok haritası için kalıcı disk alanıdır.
+  hadoop_namenode: # DataNode-1'in depoladığı HDFS blok replikaları için kalıcı disk alanıdır.
+
+  hadoop_datanode1: # DataNode-2'nin depoladığı HDFS blok replikaları için kalıcı disk alanıdır.
+
+  hadoop_datanode2: # DataNode-3'ün depoladığı HDFS blok replikaları için kalıcı disk alanıdır.
+
   hadoop_datanode3:
 
+    # Kümedeki tüm konteynerlerin servis adlarıyla (namenode, spark-master vb.) izole ve güvenli biçimde haberleşebilmesi için özel ağ tanımını yapar.
 networks:
+  # HDFS ve Spark servislerini tek bir sanal küme altında toplayan ağın adıdır.
   bigdata-net:
+    # Konteynerler arası dahili DNS çözümlemesi ve izole iletişim sağlayan standart Docker köprü (bridge) ağ sürücüsünü seçer.
     driver: bridge
